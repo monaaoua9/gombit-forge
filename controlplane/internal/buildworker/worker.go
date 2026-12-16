@@ -16,9 +16,12 @@ package buildworker
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
+	"net/http"
 	"time"
 
 	"github.com/gombit-dev/gombit-forge/controlplane/internal/cloudbuild"
@@ -216,15 +219,35 @@ func (w *Worker) process(ctx context.Context, job cloudbuild.BuildJob) {
 // track polls the Cloud build until it reaches a terminal state (or ctx/timeout),
 // reflecting each observed status onto the job. It returns the last status seen.
 func (w *Worker) track(ctx context.Context, job cloudbuild.BuildJob, cloudBuildID string) (string, error) {
-	deadline := time.Now().Add(w.trackTimeout)
+	ctx, cancel := context.WithTimeout(ctx, w.trackTimeout)
+	defer cancel()
 	ticker := time.NewTicker(w.trackPoll)
 	defer ticker.Stop()
 
+	const maxConsecutivePollErrors = 3
 	last := ""
+	pollErrors := 0
 	for {
 		b, err := w.cloud.GetBuild(ctx, job.CloudProjectID, cloudBuildID)
+		if ctx.Err() != nil {
+			return last, ctx.Err()
+		}
 		if err != nil {
-			return last, err
+			pollErrors++
+			if !retryableBuildPollError(err) || pollErrors >= maxConsecutivePollErrors {
+				return last, err
+			}
+			// A tick queued while GetBuild was running must not shorten the
+			// delay after a failed request.
+			ticker.Stop()
+			if err := waitForBuildPollRetry(ctx, buildPollBackoff(w.trackPoll, pollErrors)); err != nil {
+				return last, err
+			}
+			continue
+		}
+		if pollErrors > 0 {
+			ticker.Reset(w.trackPoll)
+			pollErrors = 0
 		}
 		if b.Status != last {
 			last = b.Status
@@ -235,15 +258,52 @@ func (w *Worker) track(ctx context.Context, job cloudbuild.BuildJob, cloudBuildI
 		if cloudTerminal(b.Status) {
 			return b.Status, nil
 		}
-		if time.Now().After(deadline) {
-			return last, fmt.Errorf("cloud build did not settle within %s", w.trackTimeout)
-		}
 		select {
 		case <-ctx.Done():
 			return last, ctx.Err()
 		case <-ticker.C:
 		}
 	}
+}
+
+// buildPollBackoff doubles the normal poll interval after each consecutive
+// transient error, up to 30s (or the configured interval if it is already longer).
+func buildPollBackoff(interval time.Duration, failures int) time.Duration {
+	limit := max(30*time.Second, interval)
+	delay := interval
+	for range failures - 1 {
+		if delay >= limit/2 {
+			return limit
+		}
+		delay *= 2
+	}
+	return delay
+}
+
+func waitForBuildPollRetry(ctx context.Context, delay time.Duration) error {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return ctx.Err()
+	}
+}
+
+// build-status lookups are reads, so transient HTTP and transport faults can be
+// retried without submitting a second Cloud build.
+func retryableBuildPollError(err error) bool {
+	var cloudErr *cloudclient.Error
+	if errors.As(err, &cloudErr) {
+		return cloudErr.Status == http.StatusRequestTimeout ||
+			cloudErr.Status == http.StatusTooManyRequests ||
+			cloudErr.Status >= http.StatusInternalServerError
+	}
+	var opErr *net.OpError
+	var netErr net.Error
+	return errors.As(err, &opErr) || (errors.As(err, &netErr) && netErr.Timeout()) ||
+		errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF)
 }
 
 // succeed records a successful build. The write is detached from the job's ctx

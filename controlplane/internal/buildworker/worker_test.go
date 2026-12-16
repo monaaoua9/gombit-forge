@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net/http"
 	"testing"
 	"time"
 
@@ -78,6 +79,8 @@ func (f fakeAsm) AssembleTarGz(_ context.Context, _ *spec.ProjectSpec, _, _ stri
 
 type fakeCloud struct {
 	createErr error
+	getErrors map[int]error // zero-based GetBuild attempts that fail without advancing statuses
+	getCalls  int
 	statuses  []string // returned by GetBuild in sequence; the last repeats
 	digest    string
 	idx       int
@@ -96,6 +99,11 @@ func (f *fakeCloud) UploadSource(_ context.Context, _, _ string, r io.Reader) er
 	return nil
 }
 func (f *fakeCloud) GetBuild(context.Context, string, string) (cloudclient.Build, error) {
+	call := f.getCalls
+	f.getCalls++
+	if err := f.getErrors[call]; err != nil {
+		return cloudclient.Build{}, err
+	}
 	s := f.statuses[min(f.idx, len(f.statuses)-1)]
 	f.idx++
 	digest := ""
@@ -133,6 +141,85 @@ func TestWorkerHappyPath(t *testing.T) {
 	}
 	if jobs.failed != nil {
 		t.Fatalf("job also marked failed: %+v", jobs.failed)
+	}
+}
+
+func TestWorkerRetriesTransientTrackingErrors(t *testing.T) {
+	jobs := &fakeJobs{job: cloudbuild.BuildJob{ID: 1, CloudProjectID: "prj_cloud"}}
+	cloud := &fakeCloud{
+		statuses: []string{"building", "building", "building", "succeeded"},
+		digest:   "sha256:cafe",
+		getErrors: map[int]error{
+			1: &cloudclient.Error{Status: http.StatusServiceUnavailable},
+			3: io.ErrUnexpectedEOF,
+			5: &cloudclient.Error{Status: http.StatusBadGateway},
+		},
+	}
+	w := fastWorker(jobs, fakeRevs{}, fakeAsm{}, cloud)
+
+	if _, err := w.RunOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if jobs.failed != nil || jobs.succeeded == nil || jobs.succeeded.digest != "sha256:cafe" {
+		t.Fatalf("succeeded = %+v, failed = %+v; want successful Cloud build", jobs.succeeded, jobs.failed)
+	}
+	if len(jobs.reflected) != 2 || jobs.reflected[0] != "building" || jobs.reflected[1] != "succeeded" {
+		t.Fatalf("reflected = %v, want [building succeeded]", jobs.reflected)
+	}
+}
+
+func TestWorkerBoundsTrackingRetries(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		pollError error
+		wantCalls int
+	}{
+		{"permanent", &cloudclient.Error{Status: http.StatusNotFound}, 2},
+		{"transient", &cloudclient.Error{Status: http.StatusServiceUnavailable}, 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			jobs := &fakeJobs{job: cloudbuild.BuildJob{ID: 1, CloudProjectID: "prj_cloud"}}
+			cloud := &fakeCloud{
+				statuses:  []string{"building", "succeeded"},
+				getErrors: map[int]error{1: tc.pollError, 2: tc.pollError, 3: tc.pollError},
+			}
+			w := fastWorker(jobs, fakeRevs{}, fakeAsm{}, cloud)
+
+			if _, err := w.RunOnce(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if jobs.succeeded != nil || jobs.failed == nil || jobs.failed.reason != failTrack || jobs.failed.status != "building" {
+				t.Fatalf("succeeded = %+v, failed = %+v; want tracking failure, preserving last Cloud status", jobs.succeeded, jobs.failed)
+			}
+			if cloud.getCalls != tc.wantCalls {
+				t.Fatalf("GetBuild calls = %d, want %d", cloud.getCalls, tc.wantCalls)
+			}
+		})
+	}
+}
+
+func TestBuildPollBackoff(t *testing.T) {
+	for _, tc := range []struct {
+		interval time.Duration
+		failures int
+		want     time.Duration
+	}{
+		{3 * time.Second, 1, 3 * time.Second},
+		{3 * time.Second, 2, 6 * time.Second},
+		{20 * time.Second, 2, 30 * time.Second},
+		{time.Minute, 2, time.Minute},
+	} {
+		if got := buildPollBackoff(tc.interval, tc.failures); got != tc.want {
+			t.Errorf("buildPollBackoff(%v, %d) = %v, want %v", tc.interval, tc.failures, got, tc.want)
+		}
+	}
+}
+
+func TestBuildPollRetryWaitCanBeCanceled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if got := waitForBuildPollRetry(ctx, time.Hour); got != context.Canceled {
+		t.Fatalf("waitForBuildPollRetry() = %v, want context.Canceled", got)
 	}
 }
 
